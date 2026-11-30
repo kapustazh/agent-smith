@@ -54,11 +54,14 @@ class OutputSection:
         self.started = False
         self.complete = False
         self.truncated = False
+        self.tail_limit = min(4096, max(1, limit // 4))
+        self.tail = ""
+        self.tail_truncated = False
 
     @staticmethod
     def _marker_line(marker: str) -> re.Pattern[str]:
         literal = re.escape(marker)
-        return re.compile(rf"\n(?:{literal}|\+ : '{literal}')\r?(?=\n)")
+        return re.compile(rf"\n\+ : '{literal}'\r?(?=\n)")
 
     def _append(self, text: str) -> None:
         accepted = text[:self.remaining]
@@ -67,10 +70,18 @@ class OutputSection:
         self.remaining -= len(accepted)
         self.truncated |= len(accepted) < len(text)
 
-    def read(self, text: str) -> None:
+    def save_tail(self, text: str) -> None:
+        tail = self.tail + text
+        self.tail_truncated |= len(tail) > self.tail_limit
+        self.tail = tail[-self.tail_limit:]
+
+    def read(self, text: str, *, final: bool = False) -> None:
         if self.complete:
+            self.save_tail(text)
             return
         buffer = self.pending + text
+        if final and not buffer.endswith("\n"):
+            buffer += "\n"
         if not self.started:
             start = self.start_line.search(buffer)
             if start is None:
@@ -86,6 +97,7 @@ class OutputSection:
             self._append(f"\n{self.end}\n")
             self.complete = True
             self.pending = ""
+            self.save_tail(buffer[end.end() + 1:])
             return
 
         cutoff = max(0, len(buffer) - self.overlap)
@@ -109,7 +121,7 @@ class ProcessCapture:
             chunk = await stream.read(4096)
             text = decoder.decode(chunk, final=not chunk)
             if index == 0 and self.section is not None:
-                self.section.read(text if chunk else text + "\n")
+                self.section.read(text, final=not chunk)
             accepted = text[:self.remaining]
             if accepted:
                 self.outputs[index].append(accepted)
@@ -156,10 +168,17 @@ class ProcessCapture:
         result = self.result
         result.stdout, result.stderr = (
             "".join(parts) for parts in self.outputs)
+        keep_tail = False
         if self.section is not None and self.section.complete:
             result.stdout = "".join(self.section.parts)
-            result.stderr = ""
             result.truncated = self.section.truncated
+            keep_tail = result.timed_out or result.exit_code != 0
+            if keep_tail:
+                self.section.save_tail(result.stderr)
+                result.stderr = self.section.tail
+                result.truncated |= self.section.tail_truncated
+            else:
+                result.stderr = ""
         notices = []
         if result.timed_out:
             notices.append("Execution timed out.")
@@ -167,17 +186,21 @@ class ProcessCapture:
             notices.append("Output truncated.")
         if result.exit_code == 137:
             notices.append("Exit 137; check the memory limit.")
-        if notices:
+        notice = "\n[" + " ".join(notices) + "]" if notices else ""
+        if (len(result.stdout) + len(result.stderr) >
+                max(0, self.limit - len(notice)) and not result.truncated):
+            result.truncated = True
+            notices.append("Output truncated.")
             notice = "\n[" + " ".join(notices) + "]"
-            if (len(result.stdout + result.stderr) >
-                    max(0, self.limit - len(notice)) and not result.truncated):
-                result.truncated = True
-                notices.append("Output truncated.")
-                notice = "\n[" + " ".join(notices) + "]"
+        if notice:
             room = max(0, self.limit - len(notice))
-            result.stdout = result.stdout[:room]
-            result.stderr = (result.stderr[:room - len(result.stdout)] +
-                             notice[:self.limit])
+            if keep_tail:
+                result.stderr = result.stderr[-room:] if room else ""
+                result.stdout = result.stdout[:room - len(result.stderr)]
+            else:
+                result.stdout = result.stdout[:room]
+                result.stderr = result.stderr[:room - len(result.stdout)]
+            result.stderr += notice[:self.limit]
         return result
 
 

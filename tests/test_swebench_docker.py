@@ -64,6 +64,7 @@ class DockerTests(unittest.IsolatedAsyncioTestCase):
             "printf '\\n' >&2\n"
             "set -x\n"
             ": '>>>>> Start Test Output'\n"
+            "printf '%s\\n' '>>>>> End Test Output'\n"
             "echo 'test summary'\n"
             "echo 'assertion details' >&2\n"
             ": '>>>>> End Test Output'\n"
@@ -78,6 +79,24 @@ class DockerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\ntest summary\n", output)
         self.assertIn("\nassertion details\n", output)
         self.assertNotIn("cleanup", output)
+
+    async def test_eval_keeps_cleanup_failure_diagnostics(self) -> None:
+        self.config.max_output_chars = 200
+        self.session.eval_script = (
+            "set -x\n"
+            ": '>>>>> Start Test Output'\n"
+            "echo 'test summary'\n"
+            ": '>>>>> End Test Output'\n"
+            "head -c 10000 /dev/zero | tr '\\000' x >&2\n"
+            "printf '\\ncleanup failed\\n' >&2\n"
+            "exit 7\n"
+        )
+        report = json.loads(await self.session.run_tests())
+        self.assertEqual(report["exit_code"], 7)
+        self.assertIn("\ntest summary\n", report["stdout"])
+        self.assertIn("\ncleanup failed\n", report["stderr"])
+        self.assertTrue(report["truncated"])
+        self.assertLessEqual(len(report["stdout"] + report["stderr"]), 200)
 
     async def test_script_logs_and_patch_stay_independent(self) -> None:
         failed = json.loads(await self.session.run_tests())
