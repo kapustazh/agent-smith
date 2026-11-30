@@ -56,6 +56,29 @@ class DockerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ToolError):
             await self.session.run_command("true", "../")
 
+    async def test_eval_keeps_test_output_after_noisy_setup(self) -> None:
+        self.config.max_output_chars = 800
+        self.session.eval_script = (
+            "printf 'setup\\n'\n"
+            "head -c 10000 /dev/zero | tr '\\000' x >&2\n"
+            "printf '\\n' >&2\n"
+            "set -x\n"
+            ": '>>>>> Start Test Output'\n"
+            "echo 'test summary'\n"
+            "echo 'assertion details' >&2\n"
+            ": '>>>>> End Test Output'\n"
+            "echo cleanup\n"
+        )
+        report = json.loads(await self.session.run_tests())
+        self.assertEqual(report["exit_code"], 0, report)
+        self.assertFalse(report["truncated"], report)
+        output = report["stdout"]
+        self.assertTrue(output.startswith(">>>>> Start Test Output\n"))
+        self.assertTrue(output.endswith(">>>>> End Test Output\n"))
+        self.assertIn("\ntest summary\n", output)
+        self.assertIn("\nassertion details\n", output)
+        self.assertNotIn("cleanup", output)
+
     async def test_script_logs_and_patch_stay_independent(self) -> None:
         failed = json.loads(await self.session.run_tests())
         self.assertEqual(failed["exit_code"], 0)

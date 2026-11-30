@@ -7,7 +7,7 @@ import unittest
 from typing import Any
 from unittest.mock import patch
 
-from src.docker_process import capture, start_process
+from src.docker_process import OutputSection, capture, start_process
 
 
 class ProcessTests(unittest.IsolatedAsyncioTestCase):
@@ -89,6 +89,42 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.truncated)
         self.assertLessEqual(len(result.stdout + result.stderr), 100)
         self.assertIn("Output truncated", result.stderr)
+
+    def test_section_matches_complete_lines_across_chunks(self) -> None:
+        output = (
+            "prefix START\n+ : 'START'\r\n"
+            "test 😀\nnot END\n+ : 'END'\r\ncleanup\n"
+        )
+        for size in (1, 7, 4096):
+            with self.subTest(size=size):
+                section = OutputSection(("START", "END"), 100)
+                for offset in range(0, len(output), size):
+                    section.read(output[offset:offset + size])
+                self.assertTrue(section.complete)
+                self.assertEqual(
+                    "".join(section.parts), "START\ntest 😀\nnot END\nEND\n",
+                )
+
+    async def test_oversized_test_section_is_still_bounded(self) -> None:
+        result = await capture([
+            sys.executable, "-c",
+            "print('setup\\nSTART\\ntest: ' + 'x' * 10000 + '\\nEND');"
+            "exit(7)",
+        ], 2, 100, section=OutputSection(("START", "END"), 100))
+        self.assertEqual(result.exit_code, 7)
+        self.assertTrue(result.stdout.startswith("START\ntest: "))
+        self.assertTrue(result.truncated)
+        self.assertLessEqual(len(result.stdout + result.stderr), 100)
+
+    async def test_incomplete_section_keeps_fallback_output(self) -> None:
+        result = await capture([
+            sys.executable, "-c",
+            "import sys; print('setup\\nSTART');"
+            "print('err', file=sys.stderr)",
+        ], 2, 100, section=OutputSection(("START", "END"), 100))
+        self.assertEqual(result.stdout, "setup\nSTART\n")
+        self.assertEqual(result.stderr, "err\n")
+        self.assertFalse(result.truncated)
 
     async def test_timeout_preserves_partial_output(self) -> None:
         result = await capture([
