@@ -8,8 +8,11 @@ from anyio import CancelScope
 from fastmcp.exceptions import ToolError
 
 from src.config_model import SandboxConfig
-from src.docker_process import ProcessResult, capture
+from src.docker_process import OutputSection, ProcessResult, capture
 from src.swebench_tools import RepositoryTools
+
+
+TEST_OUTPUT_MARKERS = (">>>>> Start Test Output", ">>>>> End Test Output")
 
 
 class DockerSession:
@@ -123,6 +126,7 @@ class DockerSession:
     async def _execute(
         self, container: str, arguments: list[str], data: bytes = b"",
         workdir: str | None = None,
+        *, section: OutputSection | None = None,
     ) -> ProcessResult:
         if workdir is None:
             workdir = self.workdir
@@ -132,7 +136,7 @@ class DockerSession:
                 ["docker", "exec", "-i", "--workdir", workdir,
                  container, *arguments],
                 self.config.max_execution_time_seconds,
-                self.config.max_output_chars, data,
+                self.config.max_output_chars, data, section=section,
             )
         except asyncio.CancelledError:
             with CancelScope(shield=True):
@@ -217,9 +221,19 @@ class DockerSession:
             name = ""
             try:
                 name = await self._create(workspace, image)
+                arguments = ["/bin/bash", "-s"]
+                section = None
+                if all(marker in self.eval_script
+                       for marker in TEST_OUTPUT_MARKERS):
+                    # Bash traces the markers on stderr and tests use stdout.
+                    arguments = ["/bin/bash", "-c", "exec /bin/bash -s 2>&1"]
+                    section = OutputSection(
+                        TEST_OUTPUT_MARKERS, self.config.max_output_chars,
+                    )
                 result = await self._execute(
-                    name, ["/bin/bash", "-s"],
+                    name, arguments,
                     self.eval_script.encode(),
+                    section=section,
                 )
                 return result.model_dump_json()
             finally:
