@@ -783,7 +783,9 @@ def main(
                           and tool_call.function.arguments.strip()):
                         arg_str = mpc_arguments_to_python(
                             tool_call.function.arguments)
-                        if not arg_str:
+                        if not arg_str and not check_str_is_json_dict(
+                            tool_call.function.arguments
+                        ):
                             messages.append(
                                 cast(
                                     ChatCompletionMessageParam,
@@ -902,7 +904,10 @@ def main(
                                 arg_str = ""
                                 if arg_json:
                                     arg_str = mpc_arguments_to_python(arg_json)
-                                    if not arg_str:
+                                    if (not arg_str
+                                            and not check_str_is_json_dict(
+                                                arg_json
+                                            )):
                                         messages.append(
                                             cast(
                                                 ChatCompletionMessageParam,
