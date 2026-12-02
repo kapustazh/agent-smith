@@ -285,10 +285,16 @@ class Sandbox:
 
         if self.mcp_stdio:
             cmd = shlex.split(self.mcp_stdio)
+            docker_env = {
+                name: os.environ[name]
+                for name in ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG")
+                if name in os.environ
+            }
             self.client = Client(
                 StdioTransport(
                     command=cmd[0],
-                    args=cmd[1:]
+                    args=cmd[1:],
+                    env=docker_env,
                 )
             )
         elif self.mcp_server:

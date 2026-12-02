@@ -1,9 +1,12 @@
 import json
+import os
+import shlex
 import subprocess
 import sys
 import unittest
 from unittest.mock import patch
 
+from sandbox import Sandbox
 from src.sandbox_connector import SandboxClient
 
 
@@ -80,3 +83,30 @@ class ConnectorTests(unittest.TestCase):
             f" print({payload!r})\n",
         )
         self.assertTrue(client.run_tool("start_task()", max_sec=1).success)
+
+
+class StdioEnvironmentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_mcp_inherits_docker_endpoint_settings(self) -> None:
+        settings = {
+            "DOCKER_HOST": "unix:///run/user/1000/docker.sock",
+            "DOCKER_CONTEXT": "rootless",
+            "DOCKER_CONFIG": "/tmp/docker-config",
+        }
+        source = (
+            "import os\n"
+            "from fastmcp import FastMCP\n"
+            "server = FastMCP('environment-test')\n"
+            "@server.tool\n"
+            "def docker_environment() -> dict[str, str | None]:\n"
+            f"    return {{key: os.getenv(key) for key in "
+            f"{tuple(settings) + ('SMITH_TEST_SECRET',)!r}}}\n"
+            "server.run(show_banner=False)\n"
+        )
+        command = shlex.join([sys.executable, "-c", source])
+        with patch.dict(os.environ, {**settings, "SMITH_TEST_SECRET": "fake"}):
+            async with Sandbox(mcp_stdio=command) as sandbox:
+                assert sandbox.client is not None
+                result = await sandbox.client.call_tool("docker_environment")
+        self.assertEqual(
+            result.structured_content, {**settings, "SMITH_TEST_SECRET": None},
+        )
