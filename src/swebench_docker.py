@@ -8,8 +8,11 @@ from anyio import CancelScope
 from fastmcp.exceptions import ToolError
 
 from src.config_model import SandboxConfig
-from src.docker_process import ProcessResult, capture
+from src.docker_process import OutputSection, ProcessResult, capture
 from src.swebench_tools import RepositoryTools
+
+
+TEST_OUTPUT_MARKERS = (">>>>> Start Test Output", ">>>>> End Test Output")
 
 
 class DockerSession:
@@ -123,19 +126,17 @@ class DockerSession:
     async def _execute(
         self, container: str, arguments: list[str], data: bytes = b"",
         workdir: str | None = None,
-        max_output_chars: int = -1
+        *, section: OutputSection | None = None,
     ) -> ProcessResult:
         if workdir is None:
             workdir = self.workdir
-        if max_output_chars < 0:
-            max_output_chars = self.config.max_output_chars
         await self._control("start", container)
         try:
             result = await capture(
                 ["docker", "exec", "-i", "--workdir", workdir,
                  container, *arguments],
                 self.config.max_execution_time_seconds,
-                max_output_chars, data,
+                self.config.max_output_chars, data, section=section,
             )
         except asyncio.CancelledError:
             with CancelScope(shield=True):
@@ -211,42 +212,6 @@ class DockerSession:
                 with CancelScope(shield=True):
                     await asyncio.shield(self._remove_image(image))
 
-    def _test_text(self, str_: str) -> str:
-        fail_ = str_.find('[FAIL]')
-        start_ = str_.find(">>>>> Start Test Output")
-        if start_ >= 0:
-            end_ = str_.find(">>>>> End Test Output", start_)
-            if end_ < 0:
-                end_ = len(str_)
-            if fail_ >= 0 and (fail_ < start_ or start_ > end_):
-                return ('[FAIL]' + str_[start_: end_ + 22])
-            else:
-                return (str_[start_: end_ + 22])
-        start_ = str_.find("======= test process starts =======")
-        if start_ < 0:
-            start_ = str_.find("======= test session starts =======")
-        if start_ >= 0:
-            end_ = str_.find("======= tests finished", start_ + 40)
-            if end_ > start_:
-                end_ = str_.find("==================", end_ + 20)
-            if end_ > start_:
-                end_ += 10
-            else:
-                end_ = len(str_)
-            if fail_ > 0:
-                return ('[FAIL] ' + str_[start_: end_])
-            else:
-                return (str_[start_: end_])
-        if len(str_) < self.config.max_output_chars:
-            return (str_)
-        if fail_ > 0 and fail_ > (self.config.max_output_chars - 35):
-            return ('[FAIL] '
-                    + str_[:self.config.max_output_chars - 25 - 7]
-                    + "[Output truncated]")
-        else:
-            return (str_[:self.config.max_output_chars-18]
-                    + "[Output truncated]")
-
     async def _run_evaluation(self, image: str) -> str:
         with tempfile.TemporaryDirectory(prefix="smith-swe-eval-") as folder:
             workspace = Path(folder).resolve()
@@ -254,21 +219,22 @@ class DockerSession:
                 "cp", f"{self.container}:{self.workdir}/.", str(workspace),
             )
             name = ""
-
-            if str(self.eval_script).find(">>>>> Start Test Output") >= 0:
-                max_output_chars = 999999
-            else:
-                max_output_chars = -1
             try:
                 name = await self._create(workspace, image)
+                arguments = ["/bin/bash", "-s"]
+                section = None
+                if all(marker in self.eval_script
+                       for marker in TEST_OUTPUT_MARKERS):
+                    # Bash traces the markers on stderr and tests use stdout.
+                    arguments = ["/bin/bash", "-c", "exec /bin/bash -s 2>&1"]
+                    section = OutputSection(
+                        TEST_OUTPUT_MARKERS, self.config.max_output_chars,
+                    )
                 result = await self._execute(
-                    name, ["/bin/bash", "-s"],
+                    name, arguments,
                     self.eval_script.encode(),
-                    max_output_chars=max_output_chars
+                    section=section,
                 )
-                if max_output_chars == 999999:
-                    result.stdout = self._test_text(str(result.stdout))
-                    result.stderr = self._test_text(str(result.stderr))
                 return result.model_dump_json()
             finally:
                 if name:
