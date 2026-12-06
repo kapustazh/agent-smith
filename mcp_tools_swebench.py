@@ -54,7 +54,7 @@ class SWEBenchMCP:
             self.run_tests,
             description=(
                 "Run eval_script with the prepared environment "
-                "on a disposable copy.\n\nReturns script logs and exit_code, "
+                "on a disposable copy. Returns script logs and exit_code, "
                 "not a benchmark "
                 "verdict."
             ),
@@ -62,8 +62,9 @@ class SWEBenchMCP:
         self.server.tool(
             self.get_patch,
             description=(
-                "Get a patch against the original commit, including new files."
-                "\n\nOversized patches return an error instead of "
+                "Get a patch against the original commit, "
+                "including new files. "
+                "Oversized patches return an error instead of "
                 "an incomplete patch."
             ),
         )

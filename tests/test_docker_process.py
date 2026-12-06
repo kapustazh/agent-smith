@@ -92,7 +92,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
 
     def test_section_matches_complete_lines_across_chunks(self) -> None:
         output = (
-            "START\nsetup\n+ : 'START'\r\n"
+            "START\nsetup [FAIL]\n+ : 'START'\r\n"
             "test 😀\nEND\n+ : 'END'\r\ncleanup\n"
         )
         for size in (1, 7, 4096):
@@ -101,6 +101,7 @@ class ProcessTests(unittest.IsolatedAsyncioTestCase):
                 for offset in range(0, len(output), size):
                     section.read(output[offset:offset + size])
                 self.assertTrue(section.complete)
+                self.assertTrue(section.failed)
                 self.assertEqual(
                     "".join(section.parts), "START\ntest 😀\nEND\nEND\n",
                 )

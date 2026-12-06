@@ -9,6 +9,9 @@ from anyio import CancelScope
 from pydantic import BaseModel
 
 
+FAILURE_MARKER = "[FAIL]"
+
+
 class ProcessResult(BaseModel):
     stdout: str = ""
     stderr: str = ""
@@ -57,6 +60,8 @@ class OutputSection:
         self.tail_limit = min(4096, max(1, limit // 4))
         self.tail = ""
         self.tail_truncated = False
+        self.failed = False
+        self.failure_overlap = ""
 
     @staticmethod
     def _marker_line(marker: str) -> re.Pattern[str]:
@@ -76,6 +81,10 @@ class OutputSection:
         self.tail = tail[-self.tail_limit:]
 
     def read(self, text: str, *, final: bool = False) -> None:
+        if not self.failed:
+            window = self.failure_overlap + text
+            self.failed = FAILURE_MARKER in window
+            self.failure_overlap = window[-(len(FAILURE_MARKER) - 1):]
         if self.complete:
             self.save_tail(text)
             return
@@ -179,6 +188,9 @@ class ProcessCapture:
                 result.truncated |= self.section.tail_truncated
             else:
                 result.stderr = ""
+        if self.section is not None and self.section.failed:
+            # The agent checks this marker even if the script exits zero.
+            result.stdout = f"{FAILURE_MARKER}\n{result.stdout}"
         notices = []
         if result.timed_out:
             notices.append("Execution timed out.")

@@ -3,6 +3,7 @@
 import sys
 import time
 import os
+import re
 import json
 from dotenv import load_dotenv, dotenv_values
 from pathlib import Path
@@ -16,7 +17,7 @@ from src.agent_utils import mpc_arguments_to_python, it_is_python_code
 from src.agent_utils import it_is_tool_call, mpc_result_to_txt
 # from src.agent_utils import extract_function_code
 from src.agent_utils import normalize_json_arguments, check_str_is_json_dict
-from src.agent_utils import parse_ernie_tool_calls
+from src.agent_utils import parse_ernie_tool_calls, is_empty_or_empty_json
 
 from openai.types.chat import ChatCompletionMessageParam
 
@@ -167,6 +168,30 @@ def main(
     solution: str = ""
     final_test: bool = False
 
+    def final_answer_chek(solution: str) -> str:
+        err_txt = ""
+        if not solution.strip():
+            err_txt = "Call final_answer() without solution.\n"
+        else:
+            if not re.match(r"^\s*diff\s+--git\s", solution):
+                err_txt = (
+                    "final_answer() returned value must be "
+                    "git diff of changes made to the repository. "
+                    "NO explanation!.\n")
+        result_ = sandbox.run_tool("print(get_patch())")
+        get_result_ = str(mpc_result_to_txt(result_.sandbox_output)).strip()
+        if not (result_.success
+                and get_result_
+                and (0 <= get_result_.find("diff") < 100)):
+            err_txt += ("Git 'get_patch()' returned nothing, "
+                        "no files in repository changed!\n")
+        if err_txt:
+            return (f"Error: {err_txt}"
+                    "Correct call example:\n"
+                    "```python\nfinal_answer(get_patch())\n```\n")
+        else:
+            return ""
+
     def final_chek() -> str:
         nonlocal final_test
         nonlocal solution
@@ -180,8 +205,10 @@ def main(
         sb_call = ('get_patch()')
         result_ = sandbox.run_tool(f"print({sb_call})")
         get_result_ = str(mpc_result_to_txt(result_.sandbox_output)).strip()
-        if not (result_.success and get_result_):
-            err_txt = ("Git 'get patch()' returned nothing, "
+        if not (result_.success
+                and get_result_
+                and (0 <= get_result_.find("diff") < 100)):
+            err_txt = ("Git 'get_patch()' returned nothing, "
                        "no files in repository changed!")
             return err_txt
 
@@ -196,6 +223,22 @@ def main(
         if get_result_ != solution.strip():
             solution = get_result_
         return ""
+
+    def add_step(steps: list[StepMetrics]) -> None:
+        llm_duration = int((llm_finish_time - llm_start_time) * 1000)
+        current_step = StepMetrics(
+            step=llm_step_number,
+            input_tokens=llm_input_tokens,
+            output_tokens=llm_output_tokens,
+            request_time_ms=llm_duration,
+            api_url=provider_url,
+            model_name=llm_model_name,
+            llm_output=llm_response_raw_text,
+            sandbox_input=sandbox_input.strip(),
+            sandbox_output=sandbox_output.strip(),
+            retries=llm_retries
+        )
+        steps.append(current_step)
 
     typer.echo("-"*20)
     typer.echo("Agent Smith CLI (SWE-bench)")
@@ -422,7 +465,7 @@ def main(
                 ")")
         if print_debug:
             print(str_)
-        start_res = sandbox.run_tool(str_, 660)
+        start_res = sandbox.run_tool(str_, 777)
 
     except Exception as ex:
         typer.secho(
@@ -579,6 +622,7 @@ def main(
     python_text: list[str] = []
     max_tool_retries = 3
     tool_call_error = 0
+    last_llm_error = ""
 
     while (
             llm_step_number < max_iterations
@@ -587,6 +631,7 @@ def main(
             and total_output_tokens < max_out_tokens
             and (int(time.perf_counter() - start_time) < max_time_s)
             and sandbox.health_check()
+            and tool_call_error <= max_tool_retries
     ):
         llm_step_number += 1
         llm_finish = True
@@ -598,7 +643,6 @@ def main(
         sandbox_output = ""
         llm_retries = 0
 
-        # print("="*10, f" Prompt (step {llm_step}):")
         typer.secho(f"==========  Prompt (step {llm_step_number}):",
                     fg=typer.colors.BLUE)
 
@@ -623,16 +667,22 @@ def main(
                     messages,
                     tools=tools_list,
                     extra_body=extra_body,
+                    timeout=777,
                 )
             else:
                 response_raw = llm.chat_raw(
                     messages,
                     tools=tools_list,
+                    timeout=777,
                 )
             llm_response_raw_text = ""
             response = response_raw.parse()
             # add current answer to list
             assistant_message = response.choices[0].message
+            last_llm_error = ""
+            if error_txt and tool_call_error == 0:
+                error_txt = ""
+
         except Exception as ex:
             typer.secho(
                 "Error: Can`t get llm response'!\n",
@@ -642,6 +692,39 @@ def main(
             # typer.Exit(code=1)
             # return
             error_txt += f"Error: Can`t get llm response'!\n{str(ex)}"
+            if not last_llm_error:
+                last_llm_error = str(ex)
+                if ("Error code: 500" in last_llm_error
+                   and "XML syntax error" in last_llm_error
+                   and "[METAL]" not in last_llm_error):
+                    sandbox_output = (
+                        "I got this error:\n"
+                        f"{ex}"
+                        "It looks like you tried to call tools in wrong way.\n"
+                        "NATIVE TOOL CALLING IS STRICTLY FORBIDDEN!\n"
+                        "You must NEVER generate:\n"
+                        "- XML function calls\n"
+                        "- XML tool_call tags\n"
+                        "- <function=...> structures\n"
+                        "- Native OpenAI tool calls\n"
+                        "- JSON tool-call objects\n\n"
+                        "I am expecting Python block with "
+                        "call of functions available within the Sandbox.\n"
+                        "Example:\n"
+                        '```python\nlist_files("*.py")\n``` \n')
+                    messages.append(
+                        cast(
+                            ChatCompletionMessageParam,
+                            {
+                                "role": "user",
+                                "content": sandbox_output}))
+                    if print_debug:
+                        print("Message to LLM:", sandbox_output)
+                    llm_finish = False
+                    llm_finish_time = time.perf_counter()
+                    llm_response_raw_text = (
+                        f"Error: Can`t get llm response'!\n{str(ex)}")
+                    add_step(steps)
             continue
 
         if response.choices[0].message.tool_calls:
@@ -687,6 +770,10 @@ def main(
             print("Input tokens:", usage.prompt_tokens)
             print("Output tokens:", usage.completion_tokens)
             print("Total tokens:", usage.total_tokens)
+            duration = int(time.perf_counter() - start_time)
+            print(f"Duration {duration}s")
+            print("Last LLM response time: "
+                  f"{int(llm_finish_time-llm_start_time)}s")
             print("-"*20)
         total_input_tokens += llm_input_tokens
         total_output_tokens += llm_output_tokens
@@ -705,13 +792,15 @@ def main(
             print("LLM content:")
             print(response.choices[0].message.content)
             # -----------
-            print("+"*10)
-            print("LLM reasoning:")
-            print(reasoning)
+            if reasoning:
+                print("+"*10)
+                print("LLM reasoning:")
+                print(reasoning)
             # -----------
-            print("+"*10)
-            print("LLM tool_calls:")
-            print(response.choices[0].message.tool_calls)
+            if response.choices[0].message.tool_calls:
+                print("+"*10)
+                print("LLM tool_calls:")
+                print(response.choices[0].message.tool_calls)
 
             print("+"*10)
 
@@ -742,7 +831,7 @@ def main(
                                                  f"{tool_name}) not found!")
                                  }))
                         tool_call_error += 1
-                        if tool_call_error < max_tool_retries:
+                        if tool_call_error <= max_tool_retries:
                             llm_finish = False
                         continue
                     arg_str = ""
@@ -772,39 +861,42 @@ def main(
                                         )
                                     }))
                             tool_call_error += 1
-                            if tool_call_error < max_tool_retries:
+                            if tool_call_error <= max_tool_retries:
                                 llm_finish = False
                             continue
-                    elif (tool_call.function.arguments
-                          and tool_call.function.arguments.strip()):
-                        arg_str = mpc_arguments_to_python(
-                            tool_call.function.arguments)
-                        if not arg_str:
-                            messages.append(
-                                cast(
-                                    ChatCompletionMessageParam,
-                                    {
-                                        "role": "tool",
-                                        "tool_call_id": call_id,
-                                        "content": (
-                                            "Error: parsing tool "
-                                            "arguments from json!\n"
-                                            f'tool_name="{tool_name}",\n'
-                                            'arguments="'
-                                            f'{tool_call.function.arguments}"'
-                                        )
-                                    }))
-                            tool_call_error += 1
-                            if tool_call_error < max_tool_retries:
-                                llm_finish = False
-                            continue
+                    else:
+                        if not is_empty_or_empty_json(
+                             tool_call.function.arguments):
+                            arg_str = mpc_arguments_to_python(
+                                tool_call.function.arguments)
+                            if not arg_str:
+                                err_mes = (
+                                    "Error: parsing tool "
+                                    "arguments from json!\n"
+                                    f'tool_name="{tool_name}",\n'
+                                    'arguments="'
+                                    f'{tool_call.function.arguments}"')
+                                messages.append(
+                                    cast(
+                                        ChatCompletionMessageParam,
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": call_id,
+                                            "content": err_mes
+                                        }))
+                                tool_call_error += 1
+                                if tool_call_error <= max_tool_retries:
+                                    llm_finish = False
+                                continue
+                        else:
+                            arg_str = ""
                     if tool_name != 'execute_sandbox':
                         sb_call = f"print({tool_name}({arg_str}))"
                     if print_debug:
                         print("Tool call:")
                         print(" - call_id:", call_id)
                         print(" - call:", sb_call)
-                    tool_call_error = 0
+
                     sandbox_input += sb_call + "\n"
                     # print("=====", sandbox_input)
                     try:
@@ -821,7 +913,23 @@ def main(
 
                     # print("-===:sandbox return:", result_)
                     tool_result = mpc_result_to_txt(result_.sandbox_output)
-                    sandbox_output += str(tool_result) + "\n"
+                    llm_finish = False
+                    if result_.success and result_.final_answer:
+                        solution = str(result_.final_answer)
+                        err_ = final_answer_chek(solution)
+                        if err_:
+                            sandbox_output += f"{err_}\n"
+                            tool_result = err_
+                            tool_call_error += 1
+                        else:
+                            sandbox_output += f"{tool_result}\n"
+                            llm_finish = True
+                            tool_call_error = 0
+                    else:
+                        sandbox_output += f"{tool_result}\n"
+                        tool_call_error = 0
+                    if print_debug:
+                        print(" - result:", tool_result)
                     messages.append(
                         cast(ChatCompletionMessageParam,
                              {
@@ -829,12 +937,6 @@ def main(
                                  "tool_call_id": call_id,
                                  "content": tool_result
                              }))
-                    llm_finish = False
-                    if print_debug:
-                        print(" - result:", tool_result)
-                    if result_.success and result_.final_answer:
-                        solution = str(result_.final_answer)
-                        llm_finish = True
                 else:
                     print("LLM try to call not supported type of call tool "
                           f"(type={tool_call.type}).")
@@ -866,7 +968,7 @@ def main(
                                         "using valid XML.\n"
                                         f"Error: {error_txt}"), }))
                         tool_call_error += 1
-                        if tool_call_error < max_tool_retries:
+                        if tool_call_error <= max_tool_retries:
                             llm_finish = False
                         continue
                     if tools_calls:
@@ -890,7 +992,7 @@ def main(
                                                  f"{tool_name}) not found!")
                                          }))
                                 tool_call_error += 1
-                                if tool_call_error < max_tool_retries:
+                                if tool_call_error <= max_tool_retries:
                                     llm_finish = False
                                 continue
 
@@ -914,7 +1016,7 @@ def main(
                                                     )
                                                 }))
                                         tool_call_error += 1
-                                        if tool_call_error < max_tool_retries:
+                                        if tool_call_error <= max_tool_retries:
                                             llm_finish = False
                                         continue
                                 sb_call = f"print({tool_name}({arg_str}))"
@@ -946,11 +1048,10 @@ def main(
                                                 )
                                             }))
                                     tool_call_error += 1
-                                    if tool_call_error < max_tool_retries:
+                                    if tool_call_error <= max_tool_retries:
                                         llm_finish = False
                                     continue
 
-                            tool_call_error = 0
                             if print_debug:
                                 print("Tool call:")
                                 print(" - call:", sb_call)
@@ -971,7 +1072,22 @@ def main(
                             # print("-===:sandbox return:", result_)
                             tool_result = mpc_result_to_txt(
                                 result_.sandbox_output)
-                            sandbox_output += str(tool_result) + "\n"
+                            llm_finish = False
+                            if result_.success and result_.final_answer:
+                                solution = str(result_.final_answer)
+                                err_ = final_answer_chek(solution)
+                                if err_:
+                                    sandbox_output += (
+                                        f"{err_}\n{tool_result}\n")
+                                    tool_result = err_
+                                    tool_call_error += 1
+                                else:
+                                    sandbox_output += str(tool_result) + "\n"
+                                    llm_finish = True
+                                    tool_call_error = 0
+                            else:
+                                sandbox_output += str(tool_result) + "\n"
+                                tool_call_error = 0
                             messages.append(
                                 cast(ChatCompletionMessageParam,
                                      {
@@ -981,12 +1097,8 @@ def main(
                                              f"{tool_result}")
                                      }))
                             tool_call_error = 0
-                            llm_finish = False
                             if print_debug:
                                 print(" - result:", tool_result)
-                            if result_.success and result_.final_answer:
-                                solution = str(result_.final_answer)
-                                llm_finish = True
                         continue
 
                 # try to find Python code
@@ -1066,14 +1178,21 @@ def main(
 
                         tool_result = mpc_result_to_txt(result_.sandbox_output)
                         sandbox_output += str(tool_result) + "\n"
-                        if print_debug:
-                            print("== sandbox result (success:",
-                                  result_.success, "):")
-                            print(result_)
-                            print("== end")
                         llm_finish = False
-                        tool_call_error = 0
+                        err_ = ""
                         if result_.success:
+                            if result_.final_answer:
+                                solution = str(result_.final_answer)
+                                err_ = final_answer_chek(solution)
+                                if err_:
+                                    tool_call_error += 1
+                                    sandbox_output += err_ + "\n"
+                                    tool_result = f"{err_}\n{tool_result}\n"
+                                else:
+                                    llm_finish = True
+                                    tool_call_error = 0
+                            else:
+                                tool_call_error = 0
                             if tool_result:
                                 messages.append({
                                     "role": "user",
@@ -1087,15 +1206,21 @@ def main(
                                                 "# Use print() if you need "
                                                 "to receive MCP tool result."),
                                 })
-                            if result_.final_answer:
-                                solution = str(result_.final_answer)
-                                llm_finish = True
                         else:
+                            tool_call_error = 0
                             messages.append({
                                 "role": "user",
                                 "content": ("Sandbox call error:\n"
                                             f"{tool_result}"),
                             })
+
+                        if print_debug:
+                            print("== sandbox result (success:",
+                                  result_.success, "):")
+                            print(result_)
+                            if err_:
+                                print(err_)
+                            print("== end")
                 else:
                     # try to find one block with tool call or solution
                     for code_txt in python_text:
@@ -1122,14 +1247,28 @@ def main(
                             tool_result = mpc_result_to_txt(
                                 result_.sandbox_output)
                             sandbox_output += str(tool_result) + "\n"
-                            if print_debug:
-                                print("== sandbox result (success:",
-                                      result_.success, "):")
-                                print(result_)
-                                print("== end")
+                            # if print_debug:
+                            #     print("== sandbox result (success:",
+                            #           result_.success, "):")
+                            #     print(result_)
+                            #     print("== end")
                             llm_finish = False
                             tool_call_error = 0
+                            err_ = ""
                             if result_.success:
+                                if result_.final_answer:
+                                    solution = str(result_.final_answer)
+                                    err_ = final_answer_chek(solution)
+                                    if err_:
+                                        tool_call_error += 1
+                                        sandbox_output += err_ + "\n"
+                                        tool_result = (
+                                            f"{err_}\n{tool_result}\n")
+                                    else:
+                                        tool_call_error = 0
+                                        llm_finish = True
+                                else:
+                                    tool_call_error = 0
                                 if tool_result:
                                     messages.append({
                                         "role": "user",
@@ -1144,16 +1283,20 @@ def main(
                                                     " to receive MCP tool "
                                                     " result."),
                                     })
-                                if result_.final_answer:
-                                    solution = str(result_.final_answer)
-                                    llm_finish = True
                             else:
+                                tool_call_error = 0
                                 messages.append({
                                     "role": "user",
                                     "content": ("Sandbox call error:\n"
                                                 f"{tool_result}"),
                                 })
-                            continue
+                            if print_debug:
+                                print("== sandbox result (success:"
+                                      f"{result_.success}:")
+                                print(result_)
+                                if err_:
+                                    print(err_)
+                                print("== end")
 
         if solution and llm_finish and tool_call_error < 1:
             test_ = final_chek()
@@ -1204,21 +1347,22 @@ def main(
                          }))
                 llm_finish = False
 
-        # Calculate duration in milliseconds accurately
-        llm_duration = int((llm_finish_time - llm_start_time) * 1000)
-        current_step = StepMetrics(
-            step=llm_step_number,
-            input_tokens=llm_input_tokens,
-            output_tokens=llm_output_tokens,
-            request_time_ms=llm_duration,
-            api_url=provider_url,
-            model_name=llm_model_name,
-            llm_output=llm_response_raw_text,
-            sandbox_input=sandbox_input.strip(),
-            sandbox_output=sandbox_output.strip(),
-            retries=llm_retries
-        )
-        steps.append(current_step)
+        add_step(steps)
+        # # Calculate duration in milliseconds accurately
+        # llm_duration = int((llm_finish_time - llm_start_time) * 1000)
+        # current_step = StepMetrics(
+        #     step=llm_step_number,
+        #     input_tokens=llm_input_tokens,
+        #     output_tokens=llm_output_tokens,
+        #     request_time_ms=llm_duration,
+        #     api_url=provider_url,
+        #     model_name=llm_model_name,
+        #     llm_output=llm_response_raw_text,
+        #     sandbox_input=sandbox_input.strip(),
+        #     sandbox_output=sandbox_output.strip(),
+        #     retries=llm_retries
+        # )
+        # steps.append(current_step)
         # print("==== ", current_step)
 
     # The last try to find solution in the last LLM response
@@ -1241,8 +1385,9 @@ def main(
     end_time = time.perf_counter()
     # Calculate duration
     duration = int(end_time - start_time)
-    typer.echo(f"⏱ Execution time: {duration // 60}:{duration % 60}"
-               " (minutes:seconds)")
+    typer.echo("⏱ Execution time: "
+               f"{duration // 60}:{duration % 60} "
+               f"(minutes:seconds) = {duration}s")
     typer.echo(f"  Input tokens: {total_input_tokens}")
     typer.echo(f"  Output tokens: {total_output_tokens}")
 
@@ -1271,7 +1416,6 @@ def main(
         typer.echo(f'❌ Result: {error_txt}')
 
     typer.echo("-"*20)
-    sandbox.close()
 
     task_solution = SolutionOutput(
         task_id=str(the_task.instance_id),
@@ -1298,8 +1442,10 @@ def main(
         typer.secho(
             f"Error: Can`t write output json in file \"{output}\"!\n{ex}",
             fg=typer.colors.RED, err=True)
-        typer.Exit(code=1)
-        return
+        # typer.Exit(code=1)
+        # return
+
+    sandbox.close()
 
 
 if __name__ == "__main__":

@@ -60,7 +60,7 @@ class DockerTests(unittest.IsolatedAsyncioTestCase):
         self.config.max_output_chars = 800
         self.session.eval_script = (
             "printf 'setup\\n'\n"
-            "head -c 10000 /dev/zero | tr '\\000' x >&2\n"
+            "head -c 1100000 /dev/zero | tr '\\000' x >&2\n"
             "printf '\\n' >&2\n"
             "set -x\n"
             ": '>>>>> Start Test Output'\n"
@@ -79,6 +79,21 @@ class DockerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("\ntest summary\n", output)
         self.assertIn("\nassertion details\n", output)
         self.assertNotIn("cleanup", output)
+        self.assertLessEqual(len(output + report["stderr"]), 800)
+
+    async def test_eval_keeps_failure_marker_on_successful_exit(self) -> None:
+        self.session.eval_script = (
+            "set -x\n"
+            ": '>>>>> Start Test Output'\n"
+            "echo 'test summary'\n"
+            ": '>>>>> End Test Output'\n"
+            "set +x\n"
+            "printf '[%s]\\n' FAIL >&2\n"
+        )
+        report = json.loads(await self.session.run_tests())
+        self.assertEqual(report["exit_code"], 0, report)
+        self.assertIn("[FAIL]", report["stdout"])
+        self.assertIn("\ntest summary\n", report["stdout"])
 
     async def test_eval_keeps_cleanup_failure_diagnostics(self) -> None:
         self.config.max_output_chars = 200

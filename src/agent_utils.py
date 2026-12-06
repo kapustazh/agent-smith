@@ -5,6 +5,27 @@ import re
 import xml.etree.ElementTree as ET
 
 
+def is_empty_or_empty_json(raw: Any) -> bool:
+    """  Check if a string is empty
+        or contains only an empty JSON object ({} or [])
+    """
+
+    if not raw:
+        return False
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    try:
+        val_ = json.loads(raw)
+        if val_:
+            return False
+        else:
+            return True
+    except json.JSONDecodeError:
+        return False
+
+
 def check_str_is_json_dict(raw: Any) -> bool:
     if not isinstance(raw, str):
         return False
