@@ -23,6 +23,7 @@
 |	[Codestral-2508](https://docs.mistral.ai/models/codestral-25-08)	|	codestral-2508	|	mistral.ai	|
 |	[Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite)	|	gemini-3.5-flash-lite	|	googleapis.com	|
 |	[Qwen3.8-27B-MLX](https://huggingface.co/Qwen/Qwen3.8-27B)	|	qwen3.8:27b-mlx	|	Ollama on Mac M4 24Gb RAM	|
+| [Gemini 3.6 Flash](https://aistudio.google.com/docs/pricing#gemini-3.6-flash) | gemini-3.6-flash | Google AI Studio free tier |
 
 
 
@@ -63,9 +64,14 @@
 |	sympy__sympy-20428	|	qwen3.8:27b-mlx	|	Fail: >300k input tokens	|	No	|	317914	|	315571	|	2343	|	6243s	|	28	|
 |	django__django-11066	|	qwen3.8:27b-mlx	|	Pass	|	Yes	|	26305	|	25739	|	464	|	566s	|	7	|
 |	django__django-13512	|	qwen3.8:27b-mlx	|	Fail: Duration > 900s	|	Yes	|	120358	|	120358	|	2017	|	2270s	|	21	|
+| sympy__sympy-13480 | gemini-3.6-flash | Pass | Yes | 47835 | 47204 | 631 | 227s | 11 |
+| sympy__sympy-18189 | gemini-3.6-flash | Over budget (10,000 output-token limit) | Yes | 20142 | 2108 | 18034 | 129s | 1 |
+| sympy__sympy-14711 | gemini-3.6-flash | Provider unavailable (HTTP 503) | No | 18371 | 18195 | 176 | 104s | 6 |
 
 
 ### Provider reliability
+
+Gemini 3.6 Flash was run on Agent Smith commit `9699aa9` at four requests per minute, with a 30-step cap, 300,000 input tokens, 10,000 output tokens, and a 900-second timeout. The three runs made 19 model requests. Google returned two HTTP 503 capacity errors and zero HTTP 429 responses. Elapsed times include request pacing. Fresh Docker runs verified both submitted patches, with 45 tests passing on `sympy__sympy-13480` and 43 passing on `sympy__sympy-18189`. The latter exceeded the output-token limit and counts as over budget.
 
 
 ### Intermediary metrics
