@@ -77,3 +77,13 @@ Gemini 3.6 Flash was run on Agent Smith commit `9699aa9` at four requests per mi
 ### Intermediary metrics
 
 |	Model / Task	|	First read file	|	First edit	file |	First run tests	|	final_answer step | Tests-pass -> final_answer gap |
+
+## Paid development diagnostic
+
+DeepSeek V4.1 Flash 1017 ran through the direct DeepSeek API on Agent Smith commit `9699aa9` from [PR #65](https://github.com/kapustazh/agent-smith/pull/65). This paid, single-task run is outside the required free-tier comparison. It used a 50-step cap, a 500,000-input-token budget, a 20,000-output-token budget, and a 2,700-second timeout.
+
+| Task | Model | Outcome | Input tokens | Output tokens | Time | Steps |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| sympy__sympy-14711 | `deepseek-flash` | Patch submitted, 4/4 tests passed in fresh Docker | 179,854 | 9,080 | 86s | 25 |
+
+The run returned zero HTTP 429 responses. The submitted diff and tool traces are in the [run JSON](benchmark/deepseek-flash-diagnostic/sympy__sympy-14711/solution.json). The original task evaluation script was used for the [independent Docker verification](benchmark/deepseek-flash-diagnostic/sympy__sympy-14711/verification.json).
